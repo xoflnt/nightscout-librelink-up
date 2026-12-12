@@ -7,6 +7,8 @@ on:
 
 jobs:
   main:
+    # Only the original project publishes Docker images; skip it in this copy
+    if: github.repository == 'timoschlueter/nightscout-librelink-up'
     runs-on: ubuntu-latest
     steps:
       - name: Set up QEMU
@@ -35,4 +37,4 @@ jobs:
           tags: timoschlueter/nightscout-librelink-up:${{github.ref_name}},timoschlueter/nightscout-librelink-up:latest
       - name: Docker Image digest
         if: startsWith(github.ref, 'refs/tags/')
-        run: echo ${{ steps.docker_build.outputs.digest }}
+        run: echo ${{ steps.docker_build_tagged.outputs.digest }}

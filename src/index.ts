@@ -73,9 +73,13 @@ axios.interceptors.response.use(
         {
             logger.error(error.message);
         }
-        return error;
+        // Reject so callers see a real failure instead of a half-empty "response"
+        return Promise.reject(error);
     }
 );
+
+// Never wait forever on LibreLink Up or Nightscout (seconds, default 30)
+axios.defaults.timeout = config.httpTimeoutSeconds * 1000;
 
 const USER_AGENT = "Mozilla/5.0 (iPhone; CPU OS 17_4.1 like Mac OS X) AppleWebKit/536.26 (KHTML, like Gecko) Version/17.4.1 Mobile/10A5355d Safari/8536.25";
 
@@ -100,9 +104,55 @@ const libreLinkUpHttpHeaders: LibreLinkUpHttpHeaders = {
     "account-id": "",
 }
 
+// Last line of defence: an unexpected error is logged and the next run tries again,
+// instead of crashing the whole uploader.
+process.on("unhandledRejection", (reason) =>
+{
+    logger.error("Unexpected error (the uploader keeps running): " + errorMessage(reason));
+});
+
+let runInProgress = false;
+
+async function runSafely(): Promise<boolean>
+{
+    if (runInProgress)
+    {
+        logger.warn("Previous run is still busy, skipping this one");
+        return true;
+    }
+    runInProgress = true;
+    try
+    {
+        await retry(main, {retryAttempts: config.retryAttempts, retryIntervalSeconds: config.retryIntervalSeconds});
+        return true;
+    } catch (error)
+    {
+        logger.error("Run failed, will try again on the next schedule: " + errorMessage(error));
+        return false;
+    } finally
+    {
+        runInProgress = false;
+    }
+}
+
+function errorMessage(error: unknown): string
+{
+    if (error instanceof Error)
+    {
+        return error.message;
+    }
+    return String(error);
+}
+
 if (config.singleShot)
 {
-    retry(main, { retryAttempts: config.retryAttempts, retryIntervalSeconds: config.retryIntervalSeconds }).then();
+    runSafely().then((ok) =>
+    {
+        if (!ok)
+        {
+            process.exitCode = 1;
+        }
+    });
 }
 else
 {
@@ -110,12 +160,12 @@ else
     logger.info("Starting cron schedule: " + schedule)
     const task = cron.schedule(schedule, () =>
     {
-        retry(main, { retryAttempts: config.retryAttempts, retryIntervalSeconds: config.retryIntervalSeconds }).then();
+        void runSafely();
     }, {});
 
     // Catch missed exectutions, and retry if exectution is missed
     task.on('execution:missed', () => {
-        retry(main, { retryAttempts: config.retryAttempts, retryIntervalSeconds: config.retryIntervalSeconds }).then();
+        void runSafely();
     });
 }
 
@@ -335,7 +385,8 @@ async function uploadToNightScout(measurementData: GraphData): Promise<void>
             logger.info("Upload of " + formattedMeasurements.length + " measurements to Nightscout succeeded");
         } catch (error)
         {
-            logger.error("Upload to NightScout failed ", error);
+            // Throw so the retry logic tries again instead of silently giving up
+            throw new Error("Upload to Nightscout failed: " + errorMessage(error));
         }
     }
     else
@@ -356,7 +407,9 @@ function dumpConnectionData(connectionData: Connection[]): void
 
 function logPickedUpConnection(connection: Connection): void
 {
-    logger.info(
+    // Logs can be public (e.g. GitHub Actions on a public repo): keep the name and Patient-ID out of normal logs
+    logger.info("-> Using the LibreLink Up connection (name and Patient-ID shown only with LOG_LEVEL=debug)");
+    logger.debug(
         "-> The following connection will be used: " + connection.firstName + " " + connection.lastName + " (Patient-ID: " +
         connection.patientId + ")");
 }
