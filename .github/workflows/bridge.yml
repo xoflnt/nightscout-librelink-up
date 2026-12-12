@@ -1,19 +1,50 @@
 name: LibreLink Bridge
+
+# How it works:
+# 1. One run uploads your readings to Nightscout every minute for about 5h40m
+#    (GitHub stops any job at 6 hours).
+# 2. Just before it ends, the run starts the next run itself, so there is no gap.
+# 3. The schedule below is only a safety net: if the chain ever breaks
+#    (GitHub outage, runner lost), it starts the bridge again within ~30 minutes.
+# 4. Only one run uploads at a time. Extra runs wait their turn.
+# To stop the bridge: open the running "LibreLink Bridge" run and press "Cancel workflow".
+# A cancelled run does not start a new one (the safety net will restart it later,
+# so to stop it for good, disable the workflow in the Actions tab).
+
 on:
   schedule:
-    - cron: '* * * * *'
+    - cron: '17,47 * * * *'
   workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'How many minutes this run keeps uploading (1 to 345)'
+        required: false
+        default: '340'
+
+permissions:
+  contents: read
+  actions: write # needed to start the next run
+
+concurrency:
+  group: librelink-bridge-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   upload:
     runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      RUN_MINUTES: ${{ inputs.minutes || '340' }}
     steps:
-      - uses: actions/checkout@v3
-      - uses: actions/setup-node@v3
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: '18'
-      - run: npm install
-      - run: npm start
+          node-version: '22'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - name: Upload readings to Nightscout
+        run: bash .github/scripts/run-bridge.sh
         env:
           LINK_UP_USERNAME: ${{ secrets.LINK_UP_USERNAME }}
           LINK_UP_PASSWORD: ${{ secrets.LINK_UP_PASSWORD }}
@@ -22,3 +53,11 @@ jobs:
           NIGHTSCOUT_API_TOKEN: ${{ secrets.NIGHTSCOUT_API_TOKEN }}
           LINK_UP_TIME_INTERVAL: "1"
           LOG_LEVEL: "info"
+          RETRY_ATTEMPTS: "2"
+          RETRY_INTERVAL_SECONDS: "15"
+          HTTP_TIMEOUT_SECONDS: "30"
+      - name: Start the next run
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/start-next-run.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
